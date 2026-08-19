@@ -1,0 +1,6 @@
+# Add this block before other native DLL entries in your offline Nightreign
+# Mod Engine 3 profile.
+
+[[natives]]
+path = "nightreign-mods/NightreignAffinityFix/NightreignAffinityFix.dll"
+load_early = true

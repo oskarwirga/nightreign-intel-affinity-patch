@@ -1,0 +1,6 @@
+*.jsonl
+*.lib
+*.pdb
+*.tmp
+.zig-cache/
+zig-cache/
