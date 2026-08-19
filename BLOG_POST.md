@@ -1,253 +1,91 @@
-# How I Fixed Elden Ring Nightreign’s Stutter on an Intel Hybrid CPU
+# Root-Causing Stutter in Elden Ring Nightreign
 
-> The problem was not my frame cap, GPU settings, display mode, or an
-> underpowered PC. Nightreign was pinning one important worker thread to three
-> logical CPUs—and on my Intel hybrid processor, that small CPU set was a
-> terrible place to put it.
+I've got 225 hours in Elden Ring Nightreign and a solid 25 hours is probably just debugging and testing mods.
+Recently, I've gone mobile and taken the game on my laptop. It's been great for the most part, but had intermittent stutters
+on my Intel Core Ultra 9 285H, regardless of what settings I used. They happened often enough to make the game
+harder and harder to play on top the difficulty of the game itself. I was running the same mod pack as my friend and
+yet only I had these problems. I wasn't sure what the root cause was but I suspected the mods exacerbated it.
 
-## The short version
+But the stutter turned out to be unrelated to the mods, even when playing vanilla I had it. I could reproduce it easily in the lobby, but
+fixing it would mostly be me spamming Codex.
 
-Elden Ring Nightreign had intermittent, settings-independent stutters on my
-Intel Core Ultra 9 285H system. They were especially noticeable during effects
-and asset-heavy moments: using an Ash of War, breaking boxes, and moving quickly
-through the world.
+## What didn’t pan out
 
-After a series of A/B tests, an ETW trace, and a purpose-built API observer, I
-found the exact cause on my machine:
+I tried lowering the FPS limit, going back to the stock 60 FPS cap, changing
+NVIDIA latency settings, switching between fullscreen and borderless,
+removing my FPS/FOV mod, and running a much smaller mod profile with
+only Seamless Co-op.
 
-- Nightreign called `SetThreadAffinityMask` itself.
-- It restricted a worker named `EWP_LOW_Single_Clus1` to mask `0xE`.
-- `0xE` means the thread could run only on logical CPUs 1, 2, and 3.
-- That worker experienced ready-to-run delays as high as **60.887 ms**.
-- Resetting its affinity to the full process mask reduced the observed maximum
-  ready delay to **1.751 ms** in the smooth comparison window.
+Codex and I had plenty of possible explanations, but no way to tell them apart.
 
-The fix is a small native DLL that waits for Nightreign to name that exact
-worker, queries the process’s current affinity mask, and restores only that
-thread to it. It does not disable E-cores, hard-code a CPU layout, alter the
-whole process, or patch the game executable on disk.
+## Turning a workaround into a repro
 
-This is best described as a targeted fix for **affected Intel hybrid-CPU
-systems**, not a universal cure for every kind of Nightreign stutter.
+I ended up going old fashioned and found [a Reddit post about an Elden Ring stuttering
+fix](https://www.reddit.com/r/Eldenring/comments/1aqv99t/potential_stuttering_fix_for_certain_players_cpu0/)
+that suggested removing CPU 0 from the game’s affinity in Task Manager. I tried
+it in Nightreign and the stuttering disappeared.
 
-## Why this was so confusing
+I thought that was that so I installed Process Lasso, set the same CPU 0 rule,
+restarted the game, and the stutter came back. I toggled CPU 0 on while
+the game was running, and it became smooth again.
 
-The machine should not have struggled with Nightreign. Other demanding games
-ran smoothly or behaved as expected when CPU-bound. Nightreign’s stutter also
-survived the usual fixes:
+One comment described the same thing: CPU 0 could be toggled without
+bringing the stutter back. Leaving CPU 0 disabled wasn't as important as just changing the affinity at all.
 
-- lowering the FPS limit;
-- returning to the stock 60 FPS cap;
-- NVIDIA Low Latency Ultra;
-- fullscreen versus borderless;
-- physically removing the FPS/FOV DLL; and
-- running a much smaller Seamless-only mod profile.
+That gave me a cheap repro: I could reliabily go from bad to good with one quick action in the same session. I
+didn’t know what the toggle changed, but now we could collect evidence without
+guessing.
 
-That made a simple GPU-performance explanation increasingly unlikely. The
-stutters were also tied to moments when the engine needed to process effects,
-destruction, or rapid traversal, which suggested that one part of the engine
-was occasionally failing to get CPU time when it needed it.
+## From a repro to a trace
 
-## The accidental fix that opened the case
+I took that repro back to Codex and it suggested recording a Windows performance
+trace across the bad state and the affinity toggle, then comparing the two.
 
-The first breakthrough came from toggling CPU 0 in Task Manager while the game
-was already running. Clearing CPU 0 and then restoring it made the stutter
-disappear for the rest of that session.
+I didn’t know what an ETW trace was or what I was supposed to find in one but I ran the commands,
+recorded it, marked the toggle, and handed it back to Codex for analysis.
 
-The important detail was not “disable CPU 0.” The working sequence ended with
-all logical CPUs enabled again:
-
-```text
-0xFFFE -> 0xFFFF
-```
-
-On this 16-logical-CPU system, `0xFFFE` temporarily excludes CPU 0 and
-`0xFFFF` restores the full mask.
-
-A Process Lasso rule applied at launch did **not** solve the problem. That was
-the clue: Nightreign had to be changing something after Process Lasso applied
-its startup rule.
-
-## What the ETW trace showed
-
-I captured the bad state and the successful in-session toggle with Windows
-Performance Recorder, then compared stable windows before and after the
-change.
-
-One thread stood out: `EWP_LOW_Single_Clus1`.
+One worker stood out to Codex: `EWP_LOW_Single_Clus1`. Before the toggle, it only ran on
+logical CPUs 1–3 and repeatedly sat ready but waiting to be scheduled. After
+the toggle, those delays disappeared.
 
 | Measurement | Before the toggle | After the toggle |
 |---|---:|---:|
 | Logical CPUs observed | 1–3 only | 0–13 during the sample |
-| Ready delays ≥ 5 ms | 26 | 0 |
-| Ready delays ≥ 16.667 ms | 15 | 0 |
+| Ready delays at least 5 ms | 26 | 0 |
+| Ready delays at least 16.667 ms | 15 | 0 |
 | Maximum ready delay | 60.887 ms | 1.751 ms |
-| 99th-percentile ready delay | — | 0.419 ms |
 
-The main game thread was not similarly starved. Disk utilization, hard faults,
-and long DPC/ISR activity did not line up with the bad interval either. The
-problem was concentrated in this worker scheduling domain.
+That still didn’t tell us who limited the worker. It could’ve been Windows, a
+driver, a mod, or the game itself.
 
-Windows documents a thread affinity mask as a bit vector describing the
-logical processors on which a thread is allowed to run. Restricting that mask
-can reduce the processor time available to the thread. `SetThreadAffinityMask`
-also returns the thread’s previous mask, which became useful when validating
-the correction. See Microsoft’s
-[`SetThreadAffinityMask` documentation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadaffinitymask).
+So we made a diagnostic DLL that logged the relevant
+Windows API calls inside `nightreign.exe` without changing them. I was inspired by wrapping externally resolved calls through `LD_PRELOAD` and the log showed Nightreign starting with the full process mask, `0xFFFF`. About
+2.7 seconds into startup, Nightreign called `SetThreadAffinityMask` with
+`0xE`, limiting a thread to logical CPUs 1, 2, and 3. Two milliseconds later,
+that thread named itself `EWP_LOW_Single_Clus1`.
 
-## Proving who set the bad mask
+Nightreign restricted this worker to a particularly bad CPU set: CPU 1 was fast and unparked, while CPUs 2 and 3 were
+slower and parked. When the worker got busy, it waited tens of milliseconds
+for CPU time.
 
-ETW showed the scheduler outcome, but I still wanted to know who requested it.
-Was this Windows, a driver, a mod, or Nightreign itself?
+The Task Manager toggle worked because it happened after Nightreign restricted
+the worker. Process Lasso applied its rule at launch, so Nightreign’s later
+per-thread change won.
 
-I built an observe-only DLL that intercepted the relevant Windows APIs inside
-`nightreign.exe` while forwarding every call unchanged. It logged the target
-thread, requested mask, previous mask, return address, thread description, and
-CPU-set topology through a bounded asynchronous writer.
+## The fix
 
-The startup trace closed the case:
+The fix is a small native DLL that waits for `EWP_LOW_Single_Clus1`, reads
+Nightreign’s process affinity, and restores only that thread to the full
+process mask.
 
-1. Nightreign read a full process mask of `0xFFFF`.
-2. It performed several early process-affinity probes/cycles.
-3. It queried the heterogeneous CPU topology.
-4. At about 2.7 seconds into the observed startup sequence,
-   `nightreign.exe+0x21E5134` called `SetThreadAffinityMask` with `0xE`.
-5. The call succeeded and returned the previous mask `0xFFFF`.
-6. Roughly two milliseconds later, that same thread named itself
-   `EWP_LOW_Single_Clus1`.
+In testing, the DLL logged just the one correction: the worker moved from
+`0xE` to the full `0xFFFF` process mask. The stutter was gone!
 
-That was a hard engine request, not an ordinary scheduler preference.
+The source, DLL, and installation instructions are in the
+[Nightreign Intel affinity patch repository](https://github.com/oskarwirga/nightreign-intel-affinity-patch).
+I tested it with Nightreign 1.3.3.0 on a Core Ultra 9 285H. It targets this
+specific affinity problem. I only use it with an offline, modded launch and not through the official anti-cheat path.
 
-The CPU topology made the choice especially poor on this machine. Of CPUs
-1–3, only CPU 1 was in the faster efficiency class and unparked at the moment
-of the topology query. CPUs 2 and 3 were in the lower class and marked parked.
-The mask also excluded the other faster logical CPUs while several engine
-worker domains competed around the first four CPU indices.
-
-Microsoft’s
-[`SYSTEM_CPU_SET_INFORMATION` documentation](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_cpu_set_information)
-defines the topology fields used here, including `EfficiencyClass` and the
-`Parked` flag. A higher numeric efficiency class indicates a faster, less
-energy-efficient processor on heterogeneous systems.
-
-## Why Process Lasso at launch could not fix it
-
-The ordering explains the failed startup rule.
-
-Process Lasso can configure the process when it appears, but Nightreign creates
-and configures this worker later. The game’s subsequent per-thread `0xE` write
-wins.
-
-The manual process-mask cycle worked only because it happened after the worker
-already existed. A separate Windows test confirmed that, on this machine,
-cycling the process mask after a test worker had been restricted reset that
-worker’s effective mask to the full process mask.
-
-That broad process cycle was useful as a diagnostic, but it was not the fix I
-wanted to ship. It touches the affinity state of every existing thread.
-
-## The targeted fix
-
-The durable fix uses the event that occurs immediately after the bad write:
-the thread receiving its exact name.
-
-In simplified form:
-
-```text
-forward SetThreadDescription exactly as requested
-
-if the call succeeded
-and the name is exactly "EWP_LOW_Single_Clus1":
-    process_mask = GetProcessAffinityMask(current_process)
-    SetThreadAffinityMask(target_thread, process_mask)
-
-restore the original result and caller-visible last error
-```
-
-The implementation deliberately does **not**:
-
-- cycle or change the process affinity;
-- permanently exclude CPU 0;
-- disable E-cores in firmware or Windows;
-- hard-code `0xFFFF`;
-- modify any other named or unnamed thread; or
-- patch `nightreign.exe` on disk.
-
-It queries the current process mask at runtime, so it respects whatever CPUs
-the process is legitimately allowed to use. Microsoft documents the process
-mask as the logical processors available to the process’s threads in
-[`SetProcessAffinityMask`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setprocessaffinitymask).
-
-## How I tested it
-
-Before trying it in Nightreign, I built a non-game integration suite around the
-same Windows APIs.
-
-The tests proved that:
-
-- every intercepted API still forwards its original arguments and result;
-- only the exact target name triggers a correction;
-- a near-match does nothing;
-- a failed thread-description call does nothing;
-- a failed process-mask query does not attempt an affinity change;
-- the original result and last-error state are preserved;
-- a deliberately broken build that reapplies `0xE` is rejected;
-- a test target moves from `0xE` to the full process mask;
-- a non-target control remains at `0xE`; and
-- the process mask itself remains unchanged.
-
-The production DLL is x64, imports no graphics API, and records the correction
-to a small JSONL log.
-
-In the first live test, the log showed exactly one correction:
-
-```text
-thread:        EWP_LOW_Single_Clus1
-previous mask: 0xE
-process mask:  0xFFFF
-applied mask:  0xFFFF
-result:        success
-failed fixes:  0
-logger drops:  0
-```
-
-Subjectively, the result was immediate: the game ran smoothly through the
-actions that had repeatedly triggered the problem before.
-
-## Who should try this—and who should not
-
-This fix is aimed at people who have all of the following:
-
-- a Windows PC with an Intel hybrid CPU or another heterogeneous CPU layout;
-- settings-independent Nightreign stalls despite otherwise adequate hardware;
-- stutters during effects, destruction, or traversal; and preferably
-- evidence that an in-session process-affinity off/on cycle removes the
-  problem.
-
-It may not help if your stutter is caused by shader compilation, a graphics
-driver, thermal throttling, storage, insufficient hardware, another mod, or a
-different engine issue. It also changes this one worker’s affinity on any
-machine where it is loaded, so I do not recommend installing it merely as a
-generic “performance tweak.”
-
-The fix was developed and tested against Nightreign 1.3.3.0 on a Core Ultra 9
-285H. The name-based trigger should be less fragile than patching a fixed
-executable address, but future game updates can still change the worker model
-or API path.
-
-Finally, this is an injected native DLL. I use it only with an offline/modded
-launch and do not recommend loading it through the official anti-cheat path.
-
-## Closing thought
-
-The surprising part was not that affinity could hurt performance. It was that
-the obvious fixes all acted at the wrong level or at the wrong time.
-
-The process had access to every logical CPU. Most of the game scheduled
-normally. One worker was restricted later, by the game itself, to a tiny and
-unfortunate heterogeneous subset. A startup affinity rule was too early; a
-process-wide toggle was unnecessarily broad. The clean solution was to wait
-for the exact worker to identify itself and correct only that thread.
-
-Sometimes a “GPU-looking” frame-time spike really is one worker waiting 60 ms
-for three bits in a CPU mask.
+I still don’t know how to read an ETW trace, but all I need is good repro!
+Once I had that, I could let Codex collect the evidence, analyze the result, and
+narrow the problem until we had a fix we could explain and verify.
